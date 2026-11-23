@@ -210,8 +210,9 @@ def _dspark_post_init(self):
         and getattr(hf, "dfly_num_hidden_layers", 0) > 0
     )
     if use_dfly:
-        from vllm_ascend.patch.hy4_dfly.config import _validate_block_fp8_config
-        _validate_block_fp8_config(target.model_arch_config.quantization_config)
+        from vllm_ascend.patch.hy4_dfly.config import validate_dfly_checkpoint
+
+        validate_dfly_checkpoint(target.model_arch_config.quantization_config, target.dtype)
         if self.model is not None and self.model != target.model:
             raise ValueError("HY4 DFly weights must be in the target checkpoint")
         if self.kv_cache_dtype not in (None, "auto", "bfloat16"):

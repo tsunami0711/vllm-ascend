@@ -39,6 +39,7 @@ def packed_broadcast_producer(
     target_packed_tensor_size = buffer_size_bytes
 
     streams = [torch.npu.Stream() for _ in range(num_buffers)]
+    default_stream = torch.npu.current_stream()
     buffer_idx = 0
 
     packing_tensor_list: list[list[torch.Tensor]] = [[] for _ in range(num_buffers)]
@@ -79,7 +80,7 @@ def packed_broadcast_producer(
         # torch.cat runs on the custom stream.  Synchronize before
         # broadcasting on the default stream so the packed data is ready.
         streams[buffer_idx].synchronize()
-        group.broadcast(packed_tensors[buffer_idx], src=src)
+        group.broadcast(packed_tensors[buffer_idx], src=src, stream=default_stream)
 
         # Move to the next buffer
         buffer_idx = (buffer_idx + 1) % num_buffers
@@ -97,6 +98,46 @@ def packed_broadcast_consumer(
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
 ) -> None:
+    """Consume packed tensors and unpack them into a list of tensors.
+
+    Args:
+        iterator: Iterator of parameter metadata. Returns (name, (shape, dtype))
+        group: Process group (PyHcclCommunicator)
+        src: Source rank (0 in current implementation)
+        post_unpack_func: Function to apply to each list of (name, tensor) after
+                         unpacking
+        buffer_size_bytes: Size in bytes for each packed tensor buffer.
+                          Both producer and consumer must use the same value.
+        num_buffers: Number of buffers for double/triple buffering.
+                    Both producer and consumer must use the same value.
+    """
+
+    for _ in _packed_broadcast_batches(iterator, group, src, post_unpack_func, buffer_size_bytes, num_buffers):
+        pass
+
+
+def packed_broadcast_iterator(
+    iterator: Iterator[tuple[str, tuple[list[int], torch.dtype]]],
+    group: Any,
+    src: int,
+    buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+    num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
+    cpu_staging: bool = False,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield a complete weight stream across received packed batches."""
+    for batch in _packed_broadcast_batches(iterator, group, src, None, buffer_size_bytes, num_buffers, cpu_staging):
+        yield from batch
+
+
+def _packed_broadcast_batches(
+    iterator: Iterator[tuple[str, tuple[list[int], torch.dtype]]],
+    group: Any,
+    src: int,
+    post_unpack_func: Callable[[list[tuple[str, torch.Tensor]]], None] | None,
+    buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+    num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
+    cpu_staging: bool = False,
+) -> Iterator[list[tuple[str, torch.Tensor]]]:
     """Consume packed tensors and unpack them into a list of tensors.
 
     Args:
@@ -167,7 +208,7 @@ def packed_broadcast_consumer(
             break
 
         # Broadcast on the default stream.
-        group.broadcast(packed_tensors[buffer_idx], src=src)
+        group.broadcast(packed_tensors[buffer_idx], src=src, stream=default_stream)
 
         # Synchronize the default stream so broadcast completes before
         # load_weights (running on the custom stream) reads the data.
@@ -176,15 +217,22 @@ def packed_broadcast_consumer(
         # Unpack and load weights on the custom stream
         with torch.npu.stream(streams[buffer_idx]):
             names, shapes, dtypes, tensor_sizes = zip(*packing_tensor_meta_data[buffer_idx])
-            post_unpack_func(
-                unpack_tensor(
-                    packed_tensors[buffer_idx],
-                    list(names),
-                    list(shapes),
-                    list(dtypes),
-                    list(tensor_sizes),
-                )
+            batch = unpack_tensor(
+                packed_tensors[buffer_idx],
+                list(names),
+                list(shapes),
+                list(dtypes),
+                list(tensor_sizes),
             )
+            if post_unpack_func is not None:
+                post_unpack_func(batch)
+
+        if post_unpack_func is None:
+            streams[buffer_idx].synchronize()
+            if cpu_staging:
+                batch = [(name, tensor.cpu()) for name, tensor in batch]
+                packed_tensors[buffer_idx] = torch.empty(0, dtype=torch.uint8, device="npu")
+            yield batch
 
         # Move to the next buffer
         buffer_idx = (buffer_idx + 1) % num_buffers
@@ -207,9 +255,8 @@ def packed_npu_ipc_producer(
     """Pack tensors into a reusable NPU IPC buffer and yield chunks.
 
     Allocates a single NPU buffer of ``buffer_size_bytes`` and registers
-    it for IPC once via ``reduce_tensor``.  Each chunk's packed data is
-    copied into this buffer before yielding, so only one IPC-shared
-    allocation exists for the lifetime of the transfer.
+    it for IPC for each chunk via ``reduce_tensor``. Each send needs a fresh
+    reference counter, even though all chunks reuse the same allocation.
 
     Args:
         iterator: Iterator of (name, tensor) pairs.
@@ -218,9 +265,6 @@ def packed_npu_ipc_producer(
         buffer_size_bytes: Exact capacity of the reusable IPC buffer.
     """
     ipc_buffer = torch.empty(buffer_size_bytes, dtype=torch.uint8, device="npu")
-    # Store only the rebuild args (drop the func); the consumer rebuilds with
-    # the well-known ``rebuild_npu_tensor``, mirroring upstream's CUDA IPC engine.
-    _, ipc_args = reduce_tensor(ipc_buffer)
 
     names: list[str] = []
     shapes: list[list[int]] = []
@@ -240,6 +284,7 @@ def packed_npu_ipc_producer(
 
         if total_bytes and total_bytes + flat.numel() > buffer_size_bytes:
             torch.npu.current_stream().synchronize()
+            _, ipc_args = reduce_tensor(ipc_buffer)
             yield {
                 "names": names,
                 "shapes": shapes,
@@ -259,6 +304,7 @@ def packed_npu_ipc_producer(
 
     if total_bytes:
         torch.npu.current_stream().synchronize()
+        _, ipc_args = reduce_tensor(ipc_buffer)
         yield {
             "names": names,
             "shapes": shapes,

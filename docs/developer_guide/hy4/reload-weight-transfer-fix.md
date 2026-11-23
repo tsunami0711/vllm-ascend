@@ -1,0 +1,111 @@
+# HY4 BF16 inference baseline
+
+This baseline starts from vLLM-Ascend `hy4-v0.30.0@2e47626d5` and
+vLLM `ced6857afa0ea7b2e3f0846a62e1394e90f15607`. The checkpoint used
+for validation is `tencent/Hy4@c10c0de5b6`. The A5 tests use CANN 9.2.1
+and the matching prebuilt native extensions and custom operator package
+from image `d8988501ab82`.
+
+```text
+quay.nju.edu.cn/ascend/vllm-ascend@sha256:405288f86ee6355b476474e086639cc436506e04b5cbc7c04eed970f87ed89a1
+```
+
+## Prepare the paired vLLM checkout
+
+Apply the [companion patch](./vllm-ced6857afa-sink-loader.patch) from this
+checkout. Set `VLLM_SOURCE` to the local vLLM checkout at the pinned commit.
+
+```bash
+ASCEND_SOURCE=$(git rev-parse --show-toplevel)
+test "$(git -C "$VLLM_SOURCE" rev-parse HEAD)" = "$(cat "$ASCEND_SOURCE/.github/vllm-main-verified.commit")"
+patch="$ASCEND_SOURCE/docs/developer_guide/hy4/vllm-ced6857afa-sink-loader.patch"
+git -C "$VLLM_SOURCE" apply --check "$patch"
+git -C "$VLLM_SOURCE" apply "$patch"
+```
+
+Use the prepared checkouts for vLLM and vLLM-Ascend together. The vLLM
+patch passes the existing TP slice of the HY4 attention sink to the
+parameter's weight loader, so layerwise reload can account for that
+parameter and update the active storage.
+
+## Start the inference service
+
+When mounting the checkouts into the pinned image, make its packaged
+native extensions visible in the mounted Ascend source package. The test
+image uses the paths below. An editable installation with the correct
+native build provides the same files.
+
+```bash
+image_ascend=/vllm-workspace/vllm-ascend/vllm_ascend
+for asset in "$image_ascend"/vllm_ascend_C*.so "$image_ascend/_cann_ops_custom"; do
+    test -e "$asset"
+    ln -sfn "$asset" "$ASCEND_SOURCE/vllm_ascend/$(basename "$asset")"
+done
+ln -sfn /vllm-workspace/vllm/vllm/_version.py "$VLLM_SOURCE/vllm/_version.py"
+HY4_OPP_VENDOR="$image_ascend/_cann_ops_custom/vendors/custom_transformer"
+```
+
+After sourcing the CANN environment, set `HY4_OPP_VENDOR` to the installed
+custom transformer vendor directory containing
+`op_api/lib/libcust_opapi.so`. The prebuilt test image already contained
+that directory. Preserve the CANN environment and put the vendor first so
+the HY4 sparse attention call can use paged KV and return softmax LSE.
+
+```bash
+test -f "$HY4_OPP_VENDOR/op_api/lib/libcust_opapi.so"
+export ASCEND_CUSTOM_OPP_PATH="$HY4_OPP_VENDOR${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export LD_LIBRARY_PATH="$HY4_OPP_VENDOR/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export HCCL_OP_EXPANSION_MODE=AIV
+export PYTHONPATH="$ASCEND_SOURCE:$VLLM_SOURCE${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+The full 78-layer, single-node BF16 smoke configuration used TP8, EP8,
+DP1, eager mode, a 4,096-token context and 2 GiB of KV per worker. It used
+`--offload-backend prefetch --offload-group-size 6 --offload-num-in-group 4
+--offload-prefetch-step 1 --offload-params w13_weight w2_weight` to fit
+its routed expert weights.
+
+The feature tests use real reduced BF16 weights. Choose the corresponding
+runtime configuration for each case.
+
+| Feature | Configuration |
+| --- | --- |
+| HTTP routed experts | `VLLM_USE_V2_MODEL_RUNNER=1`, `--enable-return-routed-experts`, `FULL_DECODE_ONLY` |
+| Sleep and checkpoint reload | `VLLM_USE_V2_MODEL_RUNNER=0`, `VLLM_SERVER_DEV_MODE=1`, `--enable-sleep-mode --no-async-scheduling --no-enable-prefix-caching`, `rl_config.enabled=true` in the additional configuration |
+| HCCL and NPU IPC | Use the sleep configuration and select the appropriate `--weight-transfer-config` backend. The passing checkpoint producers enabled CPU staging. HCCL used a separate physical producer, and IPC used a colocated producer per worker. |
+| BF16 DFly | `VLLM_USE_V2_MODEL_RUNNER=0`, `FULL_DECODE_ONLY`, `--no-async-scheduling --no-enable-prefix-caching`, `--speculative-config '{"method":"mtp","num_speculative_tokens":5}'` |
+
+HCCL passes the checkpoint to a single streaming weight load. NPU IPC
+stages packed chunks across the update and loads the complete checkpoint
+at finish. CPU staging is selected by the producer and requires a host
+memory budget. A one-shot HCCL producer should close its communicator
+after the update finishes and before process exit. BF16 DFly accepts an unquantized BF16 checkpoint and
+retains the existing checks for block FP8 exports.
+
+## Validation
+
+The same-checkpoint reload acceptance criterion is equality of text,
+token sequence and finite logprobs on both HTTP generation interfaces.
+Removing the vLLM sink patch allowed the reload call and the subsequent
+requests to succeed, but all four comparisons failed. The unmodified
+upstream pair failed the same comparison. Both CPU TP-slice tests also
+failed without the companion patch and passed with it.
+
+The historical expert-map and expert-slice compatibility patch was
+removed from this baseline. Same-checkpoint reload and NPU IPC each
+passed all four output comparisons without it. HCCL and NPU IPC each
+transferred 960 tensors and passed all four comparisons with CPU
+staging. The first HCCL producer exited with SIGSEGV after writing its
+passing report. A repeat with explicit communicator closure exited
+normally and passed the same comparisons. The unmodified upstream
+branch rejected BF16 DFly during configuration. The baseline passed
+five BF16 DFly requests and recorded 770 proposed tokens and one
+accepted token in the reduced-model smoke run. The combined source
+also passed five dual-HTTP routing probes and two concurrent chunked
+prefill probes. The selected CPU suites passed 100 tests.
+
+DCP and PCP greater than one remain blocked by this HY4 attention-sink
+implementation. Dataset accuracy and full-model weight updates are
+outside this baseline validation.
+
+AI assistance was used.

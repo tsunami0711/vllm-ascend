@@ -1,6 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 from copy import deepcopy
+
+import torch
 from transformers import PreTrainedConfig
+
+
+def validate_dfly_checkpoint(quantization_config: object, dtype: torch.dtype) -> None:
+    if quantization_config is None:
+        if dtype != torch.bfloat16:
+            raise ValueError("Unquantized HY4 DFly requires a BF16 checkpoint")
+    else:
+        _validate_block_fp8_config(quantization_config)
+
 
 def _validate_block_fp8_config(config: object) -> None:
     error = (
@@ -47,6 +58,7 @@ def _validate_block_fp8_config(config: object) -> None:
             or group.get("format") not in (None, "float-quantized")
         ):
             raise ValueError(error)
+
 
 def _derive_dfly_config(
     hf_config: PreTrainedConfig, *, target_config: PreTrainedConfig

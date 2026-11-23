@@ -31,6 +31,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from vllm_ascend.distributed.weight_transfer import packed_tensor as packed_module
 from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     packed_broadcast_consumer,
@@ -383,31 +384,27 @@ def test_packed_npu_ipc_producer_empty_iterator():
 
 
 def test_packed_npu_ipc_producer_splits_when_exceeding_buffer():
-    """Tensors that don't fit together are split across multiple chunks."""
-    patcher, args_sentinel = _install_fake_reduce_tensor()
-    with patcher:
-        tensors = [
-            ("a", torch.full((4,), 1.0, dtype=torch.float32)),  # 16 bytes
-            ("b", torch.full((4,), 2.0, dtype=torch.float32)),  # 16 bytes
-        ]
+    """Reuse storage but export a fresh IPC reference counter for each send."""
+    exported = []
+
+    def export(buffer):
+        handle = (buffer.data_ptr(), len(exported))
+        exported.append(handle)
+        return "rebuild_func", handle
+
+    with patch(f"{_MODULE}.reduce_tensor", side_effect=export):
         chunks = list(
             packed_npu_ipc_producer(
-                iterator=iter(tensors),
+                iterator=iter([("a", torch.ones(4)), ("b", torch.full((4,), 2.0))]),
                 npu_uuid="node-0",
                 post_iter_func=lambda item: item[1],
-                buffer_size_bytes=20,  # Only one 16-byte tensor fits per chunk
+                buffer_size_bytes=20,
             )
         )
-
-    assert len(chunks) == 2
-    # First chunk holds the first tensor only.
-    assert chunks[0]["names"] == ["a"]
-    assert chunks[0]["tensor_sizes"] == [16]
-    # Second chunk holds the second tensor.
-    assert chunks[1]["names"] == ["b"]
-    assert chunks[1]["tensor_sizes"] == [16]
-    # Every chunk carries the same IPC handle (reusable single buffer).
-    assert all(c["ipc_handle"] == {"node-0": args_sentinel} for c in chunks)
+    assert [chunk["names"] for chunk in chunks] == [["a"], ["b"]]
+    handles = [chunk["ipc_handle"]["node-0"] for chunk in chunks]
+    assert handles[0][0] == handles[1][0]
+    assert handles[0][1] != handles[1][1]
 
 
 def test_packed_npu_ipc_producer_raises_when_single_tensor_exceeds_buffer():
@@ -889,3 +886,27 @@ def test_packed_npu_ipc_consumer_clones_each_slice_independently():
 
     ptrs = [w[1].storage().data_ptr() for w in weights]
     assert len(set(ptrs)) == 3, f"expected 3 distinct storage ptrs, got {ptrs}"
+
+
+@pytest.mark.parametrize("num_buffers", [1, 2])
+@pytest.mark.parametrize("cpu_staging", [False, True])
+def test_packed_iterator_preserves_earlier_batches(num_buffers, cpu_staging):
+    """Deferred loaders must retain intact tensors across packed batches."""
+    tensors = [(str(i), torch.arange(4, dtype=torch.float32) + i) for i in range(4)]
+    payloads = [torch.cat([t.view(torch.uint8) for _, t in tensors[i : i + 2]]) for i in (0, 2)]
+    pending = iter(payloads)
+    group = _make_group_mock()
+    group.broadcast.side_effect = lambda target, **kw: target.copy_(next(pending))
+    received = list(
+        packed_module.packed_broadcast_iterator(
+            iterator=iter((name, (list(t.shape), t.dtype)) for name, t in tensors),
+            group=group,
+            src=0,
+            buffer_size_bytes=16,
+            num_buffers=num_buffers,
+            cpu_staging=cpu_staging,
+        )
+    )
+    assert [name for name, _ in received] == [name for name, _ in tensors]
+    for (_, actual), (_, expected) in zip(received, tensors):
+        torch.testing.assert_close(actual, expected)

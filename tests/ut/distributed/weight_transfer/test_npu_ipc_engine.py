@@ -40,6 +40,7 @@ import sys
 import types
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
 from vllm_ascend.distributed.weight_transfer import npu_ipc_engine
@@ -196,13 +197,14 @@ def test_finish_weight_update():
     engine.model_config = MagicMock()
     mock_finalize = MagicMock()
 
-    with _patch_reload_module(finalize=mock_finalize):
+    with _patch_reload_module(finalize=mock_finalize), patch("torch.npu.empty_cache"):
         engine.finish_weight_update()
 
     mock_finalize.assert_called_once_with(engine.model, engine.model_config)
 
 
-def test_receive_packed_weights_loads_model():
+@pytest.mark.parametrize("cpu_staging", [False, True])
+def test_receive_packed_weights_loads_model(cpu_staging):
     packed_weights = [("model.weight", torch.tensor([1.0, 2.0, 3.0]))]
     update_info = MagicMock(
         tensor_sizes=[12],
@@ -215,7 +217,9 @@ def test_receive_packed_weights_loads_model():
     engine = object.__new__(NPUIPCWeightTransferEngine)
     engine.model = MagicMock()
     engine.device = MagicMock(index=0)
+    engine.model_config = MagicMock()
     engine.packed = True
+    engine.cpu_staging = cpu_staging
 
     with (
         patch(f"{_MODULE}.npu_generate_uuid", return_value="node-0"),
@@ -223,8 +227,12 @@ def test_receive_packed_weights_loads_model():
             f"{_MODULE}.packed_npu_ipc_consumer",
             return_value=packed_weights,
         ) as mock_consumer,
+        _patch_reload_module(),
+        patch("torch.npu.empty_cache"),
     ):
+        engine.start_weight_update()
         engine.receive_weights(update_info)
+        engine.finish_weight_update()
 
     mock_consumer.assert_called_once_with(
         ipc_handle=update_info.ipc_handles,
@@ -235,4 +243,42 @@ def test_receive_packed_weights_loads_model():
         tensor_sizes=update_info.tensor_sizes,
         device_index=0,
     )
-    engine.model.load_weights.assert_called_once_with(packed_weights)
+    engine.model.load_weights.assert_called_once()
+    received = list(engine.model.load_weights.call_args.args[0])
+    assert received[0][0] == packed_weights[0][0]
+    torch.testing.assert_close(received[0][1], packed_weights[0][1])
+
+
+def test_packed_update_validates_all_chunks_and_retains_values():
+    """A reused producer buffer must survive a whole-checkpoint validation."""
+    engine = object.__new__(NPUIPCWeightTransferEngine)
+    engine.model = MagicMock()
+    engine.model_config = MagicMock()
+    engine.device = torch.device("cpu")
+    engine.packed = True
+    engine.cpu_staging = True
+    storage = torch.tensor([1.0, 2.0])
+    seen = []
+
+    def load(weights):
+        values = dict(weights)
+        assert set(values) == {"visual.a", "visual.b"}
+        seen.append({name: value.clone() for name, value in values.items()})
+
+    engine.model.load_weights.side_effect = load
+    with (
+        _patch_reload_module(),
+        patch("torch.npu.empty_cache"),
+        patch(f"{_MODULE}.npu_generate_uuid", return_value="node-0"),
+        patch(f"{_MODULE}.packed_npu_ipc_consumer") as consumer,
+    ):
+        engine.start_weight_update()
+        for name, value in [("visual.a", 1.0), ("visual.b", 2.0)]:
+            storage.fill_(value)
+            consumer.return_value = [(name, storage)]
+            engine.receive_weights(MagicMock(tensor_sizes=[8], ipc_handles={}))
+        storage.zero_()
+        engine.finish_weight_update()
+    assert len(seen) == 1
+    torch.testing.assert_close(seen[0]["visual.a"], torch.ones(2))
+    torch.testing.assert_close(seen[0]["visual.b"], torch.full((2,), 2.0))

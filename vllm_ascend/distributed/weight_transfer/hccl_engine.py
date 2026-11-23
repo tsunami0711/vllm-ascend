@@ -22,7 +22,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     DEFAULT_PACKED_NUM_BUFFERS,
-    packed_broadcast_consumer,
+    packed_broadcast_iterator,
 )
 
 
@@ -88,6 +88,9 @@ class HCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     """Number of buffers for double/triple buffering during packed transfer.
     Both producer and consumer must use the same value."""
 
+    cpu_staging: bool = False
+    """Stage received tensors on CPU during deferred checkpoint loading."""
+
     def __post_init__(self):
         """Validate that all lists have the same length."""
         num_params = len(self.names)
@@ -136,7 +139,11 @@ class HCCLWeightTransferEngine(WeightTransferEngine[HCCLWeightTransferInitInfo, 
             finalize_layerwise_reload,
         )
 
+        # Deferred layers need room after transfer scratch is released.
+        torch.npu.empty_cache()
         finalize_layerwise_reload(self.model, self.model_config)
+        # Release reload scratch buffers before the allocator restores KV cache.
+        torch.npu.empty_cache()
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:
         """
@@ -193,22 +200,31 @@ class HCCLWeightTransferEngine(WeightTransferEngine[HCCLWeightTransferInitInfo, 
                     dtype = getattr(torch, dtype_name)
                     yield (name, (shape, dtype))
 
-            packed_broadcast_consumer(
-                iterator=state_dict_info_iterator(),
-                group=self.model_update_group,
-                src=0,
-                post_unpack_func=self.model.load_weights,
-                buffer_size_bytes=update_info.packed_buffer_size_bytes,
-                num_buffers=update_info.packed_num_buffers,
+            self.model.load_weights(
+                packed_broadcast_iterator(
+                    iterator=state_dict_info_iterator(),
+                    group=self.model_update_group,
+                    src=0,
+                    buffer_size_bytes=update_info.packed_buffer_size_bytes,
+                    num_buffers=update_info.packed_num_buffers,
+                    cpu_staging=update_info.cpu_staging,
+                )
             )
         else:
-            # Use simple one-by-one broadcasting
-            for name, dtype_name, shape in zip(update_info.names, update_info.dtype_names, update_info.shapes):
-                dtype = getattr(torch, dtype_name)
-                weight = torch.empty(shape, dtype=dtype, device="npu")
-                self.model_update_group.broadcast(weight, src=0, stream=torch.npu.current_stream())
-                self.model.load_weights([(name, weight)])
-                del weight
+
+            def received_weights():
+                for name, dtype_name, shape in zip(update_info.names, update_info.dtype_names, update_info.shapes):
+                    dtype = getattr(torch, dtype_name)
+                    weight = torch.empty(shape, dtype=dtype, device="npu")
+                    self.model_update_group.broadcast(weight, src=0, stream=torch.npu.current_stream())
+                    if update_info.cpu_staging:
+                        staged_weight = weight.cpu()
+                        del weight
+                        yield name, staged_weight
+                    else:
+                        yield name, weight
+
+            self.model.load_weights(received_weights())
 
     def shutdown(self) -> None:
         if self.model_update_group is not None:

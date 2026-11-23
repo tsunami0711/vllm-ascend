@@ -41,10 +41,12 @@ if TYPE_CHECKING:
 class NPUIPCWeightTransferInitInfo(WeightTransferInitInfo):
     """Initialization info for NPU IPC weight transfer backend.
 
-    No initialization needed for NPU IPC.
+    Records packing and optional CPU staging; no rendezvous is needed.
     """
 
     packed: bool = False
+    cpu_staging: bool = False
+    """Buffer packed chunks on CPU and load the complete checkpoint at finish."""
 
 
 @lru_cache(maxsize=1)
@@ -92,12 +94,9 @@ def npu_generate_uuid(logical_device: int | None = None) -> str:
 
 @dataclass
 class NPUIPCTrainerInitInfo(IPCTrainerInitInfo):
-    """NPU IPC trainer init info — overrides the backend key only.
+    """NPU IPC settings, including optional deferred checkpoint CPU staging."""
 
-    ``IPCTrainerInitInfo`` already provides ``packed`` and
-    ``packed_buffer_size_bytes``; this subclass only rebinds the
-    factory ``backend`` from ``"ipc"`` to ``"npu_ipc"``.
-    """
+    cpu_staging: bool = False
 
     backend: ClassVar[str] = "npu_ipc"
 
@@ -149,17 +148,21 @@ class NPUIPCWeightTransferEngine(  # type: ignore[no-redef]
         # Set from the trainer-supplied init info at the handshake; defaults
         # are only for the (unreachable) receive-before-init case.
         self.packed = False
+        self.cpu_staging = False
+        self._pending_weights: list[tuple[str, torch.Tensor]] = []
 
     def init_transfer_engine(self, init_info: NPUIPCWeightTransferInitInfo) -> None:
         """Record the trainer-supplied wire params so the worker decodes
         exactly as the trainer encoded."""
         self.packed = init_info.packed
+        self.cpu_staging = init_info.cpu_staging
 
     def start_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import (
             initialize_layerwise_reload,
         )
 
+        self._pending_weights = []
         initialize_layerwise_reload(self.model)
 
     def finish_weight_update(self) -> None:
@@ -167,7 +170,11 @@ class NPUIPCWeightTransferEngine(  # type: ignore[no-redef]
             finalize_layerwise_reload,
         )
 
+        if getattr(self, "_pending_weights", None):
+            self.model.load_weights(iter(self._pending_weights))
         finalize_layerwise_reload(self.model, self.model_config)
+        self._pending_weights = []
+        torch.npu.empty_cache()
 
     def receive_weights(self, update_info: NPUIPCWeightTransferUpdateInfo) -> None:
         """Receive weights from the trainer via NPU IPC handles.
@@ -225,7 +232,12 @@ class NPUIPCWeightTransferEngine(  # type: ignore[no-redef]
                 weight = rebuild_npu_tensor(*list_args)
                 weights.append((name, weight))
 
-        self.model.load_weights(weights)
+        if self.packed and self.cpu_staging:
+            # Packed RPCs are chunks of one checkpoint. Validate only at finish;
+            # CPU copies also outlive the producer's reusable IPC buffer.
+            self._pending_weights.extend((name, weight.to("cpu", copy=True)) for name, weight in weights)
+        else:
+            self.model.load_weights(weights)
 
     def shutdown(self) -> None:
         pass
@@ -251,6 +263,7 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
         source: "WeightSource",
         is_sender: bool = True,
         packed: bool = False,
+        cpu_staging: bool = False,
         packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     ) -> None:
         TrainerWeightTransferEngine.__init__(
@@ -260,6 +273,7 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
             is_sender=is_sender,
         )
         self.packed = packed
+        self.cpu_staging = cpu_staging
         self.packed_buffer_size_bytes = packed_buffer_size_bytes
         self.device_index = torch.accelerator.current_device_index()
         self.npu_uuid = npu_generate_uuid()
@@ -277,12 +291,15 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
             source=source,
             is_sender=init_info.is_sender,
             packed=init_info.packed,
+            cpu_staging=init_info.cpu_staging,
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
         )
         # IPC needs no data-plane rendezvous. The sender ships the must-agree
         # ``packed`` flag so the worker decodes exactly as this trainer encodes.
         if engine.is_sender:
-            engine.client.init_weight_transfer_engine({"packed": init_info.packed})
+            engine.client.init_weight_transfer_engine(
+                {"packed": init_info.packed, "cpu_staging": init_info.cpu_staging}
+            )
         return engine
 
     def send_weights(self) -> None:
