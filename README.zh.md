@@ -24,6 +24,14 @@ vLLM Ascend Plugin
 </p>
 
 ---
+
+## Ascend A5 上的 HY4 BF16 推理
+
+本分支已集成 HCCL／NPU IPC 权重传输修复及 BF16 DFly 支持。部署前只需在
+独立的 vLLM `ced6857afa` 工作树应用随分支提供的 attention sink 重载补丁。
+具体命令、实测 CANN 9.2.1 软件栈和服务配置见
+[HY4 部署指南](docs/developer_guide/hy4/reload-weight-transfer-fix.md)。
+
 *最新消息* 🔥
 
 - [2026/10] 我们发布了新的候选版本 [v0.30.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0rc1)! 请按照[官方指南](https://docs.vllm.ai/projects/ascend/en/v0.30.0rc1/)开始在 Ascend 上部署 vLLM Ascend Plugin。

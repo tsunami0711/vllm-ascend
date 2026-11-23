@@ -24,6 +24,15 @@ vLLM Ascend Plugin
 </p>
 
 ---
+
+## HY4 BF16 on Ascend A5
+
+This branch already includes the HCCL and NPU IPC weight-transfer fixes and
+BF16 DFly support. Before deployment, apply the bundled HY4 attention-sink
+reload patch to the separate vLLM checkout at `ced6857afa`. Follow the
+[HY4 deployment guide](docs/developer_guide/hy4/reload-weight-transfer-fix.md)
+for the patch command, the tested CANN 9.2.1 stack, and the serving configuration.
+
 *Latest News* 🔥
 
 - [2026/09] We released the new release candidate [v0.26.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.26.0rc1)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.26.0rc1/) to start using vLLM Ascend Plugin on Ascend.

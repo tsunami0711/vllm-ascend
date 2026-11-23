@@ -1,16 +1,34 @@
 # HY4 BF16 inference baseline
 
-This baseline starts from vLLM-Ascend `hy4-v0.30.0@2e47626d5` and
-vLLM `ced6857afa0ea7b2e3f0846a62e1394e90f15607`. The checkpoint used
-for validation is `tencent/Hy4@c10c0de5b6`. The A5 tests use CANN 9.2.1
-and the matching prebuilt native extensions and custom operator package
-from image `d8988501ab82`.
+## Tested software stack
+
+| Component | Version |
+| --- | --- |
+| Accelerator | Ascend A5 (Ascend950DT) |
+| Host OS | openEuler 24.03 LTS-SP4 |
+| Host Ascend driver | `25.1.rc3` |
+| vLLM-Ascend | `codex/hy4-bf16-baseline` based on `hy4-v0.30.0@2e47626d5` |
+| vLLM | `ced6857afa0ea7b2e3f0846a62e1394e90f15607` with the bundled sink patch |
+| CANN | `9.2.1` |
+| Python | `3.12.16` |
+| PyTorch | `2.10.0+cpu` |
+| torch-npu | `2.10.0.post7` |
+| Triton-Ascend | `3.6.0.post2` (Triton module version `3.6.0`) |
+| Transformers | `5.14.1` |
+| Checkpoint source | `tencent/Hy4@c10c0de5b6`, native BF16 |
+
+The validation runs mounted the two Python source checkouts and reused the
+native extensions and custom operator package in image `d8988501ab82`.
 
 ```text
 quay.nju.edu.cn/ascend/vllm-ascend@sha256:405288f86ee6355b476474e086639cc436506e04b5cbc7c04eed970f87ed89a1
 ```
 
 ## Prepare the paired vLLM checkout
+
+The HCCL and NPU IPC weight-transfer fixes and BF16 DFly support are
+already in this vLLM-Ascend branch. The sink reload patch is the only
+patch to apply separately.
 
 Apply the [companion patch](./vllm-ced6857afa-sink-loader.patch) from this
 checkout. Set `VLLM_SOURCE` to the local vLLM checkout at the pinned commit.
@@ -59,14 +77,14 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export PYTHONPATH="$ASCEND_SOURCE:$VLLM_SOURCE${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-The full 78-layer, single-node BF16 smoke configuration used TP8, EP8,
+The upstream-base 78-layer, single-node BF16 smoke used TP8, EP8,
 DP1, eager mode, a 4,096-token context and 2 GiB of KV per worker. It used
 `--offload-backend prefetch --offload-group-size 6 --offload-num-in-group 4
 --offload-prefetch-step 1 --offload-params w13_weight w2_weight` to fit
 its routed expert weights.
 
-The feature tests use real reduced BF16 weights. Choose the corresponding
-runtime configuration for each case.
+The combined baseline feature tests use real eight-layer BF16 weights.
+Choose the corresponding runtime configuration for each case.
 
 | Feature | Configuration |
 | --- | --- |
