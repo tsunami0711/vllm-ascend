@@ -423,6 +423,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "hy4_decode_allgather": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "enable_mc2_hierarchy_comm": false,
@@ -571,6 +572,9 @@ class AscendConfig:
         == DeviceAdaptorFamily.FP8_OPTIMIZED
     )
     enable_prefill_mc2: bool = False
+    # For HY4 VL TP8/EP8, match the training-side BF16 MoE combine order
+    # on small A5 decode batches. Larger batches keep the hardware policy.
+    hy4_decode_allgather: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"

@@ -14,7 +14,7 @@ from vllm.config import VllmConfig, get_current_vllm_config, set_current_vllm_co
 
 from vllm_ascend.ops.layernorm import AscendRMSNorm
 from vllm_ascend.ops.rotary_embedding import gather_mrope_cache, get_cos_and_sin_mla
-from vllm_ascend.patch.hy4_vl.config import HYV4VLConfig
+from vllm_ascend.patch.hy4_vl.config import HYV4VLConfig, register_hy4_vl_config
 from vllm_ascend.patch.hy4_vl.model import HYV4VLForConditionalGeneration
 from vllm_ascend.patch.hy4_vl.processing import HYV4VLProcessingInfo
 from vllm_ascend.patch.hy4_vl.processor import (
@@ -24,6 +24,23 @@ from vllm_ascend.patch.hy4_vl.processor import (
     vision_token_count,
 )
 from vllm_ascend.patch.hy4_vl.random_weights import initialize_missing_vision_weights
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_hy4_config_registration_respects_native_transformers_config(native):
+    model_type = "hy_v4_vl"
+    mapping = {model_type: "HYV4VLConfig"} if native else {}
+    with (
+        patch("transformers.models.auto.configuration_auto.CONFIG_MAPPING_NAMES", mapping),
+        patch("transformers.AutoConfig.register") as register,
+        patch("vllm.transformers_utils.config._CONFIG_REGISTRY", {}) as registry,
+    ):
+        register_hy4_vl_config()
+    assert registry[model_type] is HYV4VLConfig
+    if native:
+        register.assert_not_called()
+    else:
+        register.assert_called_once_with(model_type, HYV4VLConfig, exist_ok=True)
 
 
 def test_unquantized_vision_does_not_inherit_text_norm_bias_quantization(monkeypatch):

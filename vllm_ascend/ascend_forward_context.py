@@ -37,6 +37,7 @@ _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", defa
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
 _MC2_TOKENS_PER_RANK_LIMIT = 512
+_HY4_ALIGNED_GROUP_SIZE = 8
 
 
 def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
@@ -340,7 +341,8 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if get_ascend_config().enable_fused_mc2 == 1:
+    ascend_config = get_ascend_config()
+    if ascend_config.enable_fused_mc2 == 1:
         if is_mega_moe_supported():
             if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
                 # The A5 mega moe (FUSED_MC2) operator only supports a subset of
@@ -357,6 +359,23 @@ def _select_capacity_and_world_size_moe_comm_method(
     )
     world_size = vllm_config.parallel_config.world_size_across_dp
     if (num_tokens is None or num_tokens <= mc2_tokens_capacity) and world_size > 1:
+        # MC2 and AllGather combine the same Top-8 outputs with different
+        # rounding. A single decode token may be padded to a full TP group.
+        if (
+            ascend_config.hy4_decode_allgather
+            and not is_draft_model
+            and num_tokens is not None
+            and 0 < num_tokens <= _HY4_ALIGNED_GROUP_SIZE
+            and world_size == vllm_config.parallel_config.tensor_parallel_size == _HY4_ALIGNED_GROUP_SIZE
+            and vllm_config.parallel_config.enable_expert_parallel
+            and num_experts_per_tok == _HY4_ALIGNED_GROUP_SIZE
+            and vllm_config.model_config.hf_config.model_type == "hy_v4_vl"
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and getattr(vllm_config.model_config, "quantization", None) is None
+            and getattr(vllm_config, "quant_config", None) is None
+        ):
+            logger.info_once("HY4 TP8/EP8 alignment selected AllGather for small MoE batches.")
+            return MoECommType.ALLGATHER
         return MoECommType.MC2
     if world_size <= num_experts_per_tok:
         return MoECommType.ALLGATHER

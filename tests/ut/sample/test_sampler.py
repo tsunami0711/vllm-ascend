@@ -28,6 +28,11 @@ def _cpu_safe_npu_sample():
 
 
 class TestAscendSampler(TestBase):
+    def test_init_with_processed_logprobs(self):
+        sampler = AscendSampler(logprobs_mode="processed_logprobs")
+        self.assertEqual(sampler.logprobs_mode, "processed_logprobs")
+        self.assertEqual(sampler.topk_topp_sampler.logprobs_mode, "processed_logprobs")
+
     def test_init_with_raw_logprobs(self):
         sampler = AscendSampler(logprobs_mode="raw_logprobs")
         self.assertEqual(sampler.logprobs_mode, "raw_logprobs")

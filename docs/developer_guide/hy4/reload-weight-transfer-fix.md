@@ -46,6 +46,25 @@ patch passes the existing TP slice of the HY4 attention sink to the
 parameter's weight loader, so layerwise reload can account for that
 parameter and update the active storage.
 
+## Optional aligned GRPO rollout
+
+When running the unquantized BF16 A5 HY4 VL model with TP8, EP8 and top-8 routing,
+set the following options on the verl rollout worker.
+
+```bash
+actor_rollout_ref.rollout.logprobs_mode=processed_logprobs
++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.hy4_decode_allgather=True
+```
+
+The v1 runner forwards the requested scoring mode to the sampler.
+`hy4_decode_allgather` defaults to false. It changes non-draft MC2
+dispatch to AllGather for 1–8 tokens, including padding to a TP group.
+This also affects very short prefills. Fused MC2 and larger batches keep
+their original dispatch. The reference workload uses one request at a
+time, eager execution, no prefix caching and no chunked prefill. Check
+the worker log for `HY4 TP8/EP8 alignment selected AllGather` and compare
+masked rollout log probabilities with actor scores before policy updates.
+
 ## Start the inference service
 
 When mounting the checkouts into the pinned image, make its packaged

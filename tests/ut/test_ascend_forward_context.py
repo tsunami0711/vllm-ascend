@@ -86,6 +86,7 @@ def _patch_select_moe_comm_method_deps(
     capacity: int = 128,
     ep_world_size: int = 8,
     enable_fused_mc2: int = 0,
+    hy4_decode_allgather: bool = False,
     is_moe: bool = True,
 ):
     monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
@@ -95,7 +96,7 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2, hy4_decode_allgather=hy4_decode_allgather),
     )
 
 
@@ -463,6 +464,59 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     vllm_config = _make_vllm_config(world_size=world_size, top_k_experts=top_k_experts)
 
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "expected"),
+    [
+        (None, MoECommType.MC2),
+        (0, MoECommType.MC2),
+        (1, MoECommType.ALLGATHER),
+        (8, MoECommType.ALLGATHER),
+        (9, MoECommType.MC2),
+        (129, MoECommType.ALLGATHER),
+    ],
+)
+def test_hy4_allgather_only_overrides_small_a5_mc2_batches(monkeypatch, num_tokens, expected):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, hy4_decode_allgather=True)
+    cfg = _make_vllm_config(tensor_parallel_size=8, num_experts_per_tok=8)
+    cfg.model_config.hf_config = SimpleNamespace(model_type="hy_v4_vl")
+    cfg.model_config.dtype = torch.bfloat16
+    assert afc.select_moe_comm_method(num_tokens, cfg) == expected
+
+
+@pytest.mark.parametrize("dtype,quant", [(torch.float16, None), (torch.bfloat16, "fp8")])
+def test_hy4_allgather_skips_other_weight_formats(monkeypatch, dtype, quant):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, hy4_decode_allgather=True)
+    cfg = _make_vllm_config(tensor_parallel_size=8, num_experts_per_tok=8)
+    cfg.model_config.hf_config = SimpleNamespace(model_type="hy_v4_vl")
+    cfg.model_config.dtype = dtype
+    cfg.model_config.quantization = quant
+    assert afc.select_moe_comm_method(1, cfg) == MoECommType.MC2
+
+
+@pytest.mark.parametrize(
+    ("enabled", "draft", "fused", "model_type", "tp", "world", "top_k", "expected"),
+    [
+        (False, False, 0, "hy_v4_vl", 8, 8, 8, MoECommType.MC2),
+        (True, True, 0, "hy_v4_vl", 8, 8, 8, MoECommType.MC2),
+        (True, False, 1, "hy_v4_vl", 8, 8, 8, MoECommType.FUSED_MC2),
+        (True, False, 0, "other", 8, 8, 8, MoECommType.MC2),
+        (True, False, 0, "hy_v4_vl", 4, 8, 8, MoECommType.MC2),
+        (True, False, 0, "hy_v4_vl", 8, 16, 8, MoECommType.MC2),
+        (True, False, 0, "hy_v4_vl", 8, 8, 4, MoECommType.MC2),
+        (True, False, 0, "hy_v4_vl", 8, 8, 8, MoECommType.ALLGATHER),
+    ],
+)
+def test_hy4_allgather_scope(monkeypatch, enabled, draft, fused, model_type, tp, world, top_k, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch, device_type=AscendDeviceType.A5, enable_fused_mc2=fused, hy4_decode_allgather=enabled
+    )
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    cfg = _make_vllm_config(tensor_parallel_size=tp, world_size=world, top_k_experts=top_k)
+    cfg.model_config.hf_config = SimpleNamespace(model_type=model_type)
+    cfg.model_config.dtype = torch.bfloat16
+    assert afc.select_moe_comm_method(1, cfg, is_draft_model=draft) == expected
 
 
 @pytest.mark.parametrize("num_tokens", [128, 4096])

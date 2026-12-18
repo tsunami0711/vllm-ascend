@@ -418,7 +418,9 @@ class NPUModelRunner(GPUModelRunner):
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
 
-        self.sampler = AscendSampler()
+        # Keep the model's requested scoring semantics when replacing the GPU
+        # sampler. In particular, on-policy rollout can request processed logps.
+        self.sampler = AscendSampler(logprobs_mode=vllm_config.model_config.logprobs_mode)
         self.attn_state: AscendAttentionState | None = None
 
         # Ascend-specific configurations

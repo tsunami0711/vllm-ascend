@@ -154,7 +154,11 @@ class HYV4VLConfig(PreTrainedConfig):
 def register_hy4_vl_config() -> None:
     # General-plugin registration runs before ModelConfig loads HF overrides.
     from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
     _CONFIG_REGISTRY["hy_v4_vl"] = HYV4VLConfig
-    AutoConfig.register("hy_v4_vl", HYV4VLConfig, exist_ok=True)
+    # Keep the native processor/config pairing for the trainer when the same
+    # Python environment serves both HF and vLLM.
+    if "hy_v4_vl" not in CONFIG_MAPPING_NAMES:
+        AutoConfig.register("hy_v4_vl", HYV4VLConfig, exist_ok=True)
