@@ -28,6 +28,12 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# ** File: hy4_vl/batch_invariance.py**
+#    Why: BF16 reductions and projections can round differently when HY4 requests share a batch.
+#    How: The opt-in V1 runner scopes overrides to one eager forward on the worker's own model.
+#    Related PR: None. This targets the local HY4 VL bridge and the A5 TP8/EP8 communication path.
+#    Future Plan: Remove once native HY4 kernels reproduce isolated-request logprobs under batching.
+#
 # * Platform Patch:
 # ==========#
 # Entries are listed in alphabetical order by file name.

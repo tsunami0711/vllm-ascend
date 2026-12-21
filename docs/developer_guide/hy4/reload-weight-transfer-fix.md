@@ -65,6 +65,64 @@ time, eager execution, no prefix caching and no chunked prefill. Check
 the worker log for `HY4 TP8/EP8 alignment selected AllGather` and compare
 masked rollout log probabilities with actor scores before policy updates.
 
+### HY4 Batch Invariance
+
+Set `additional_config.hy4_batch_invariance` to `true` on every rollout
+worker to reproduce the small-batch BF16 policy. It defaults to `false`.
+For verl, use the following overrides with the aligned actor and rollout
+configuration above. The new flag enables `hy4_decode_allgather` automatically,
+so the separate AllGather override is optional.
+
+```bash
+actor_rollout_ref.rollout.max_num_seqs=4
+actor_rollout_ref.rollout.enforce_eager=True
+actor_rollout_ref.rollout.enable_prefix_caching=False
+actor_rollout_ref.rollout.enable_chunked_prefill=False
+actor_rollout_ref.rollout.logprobs_mode=processed_logprobs
++actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=False
++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.hy4_batch_invariance=True
+```
+
+For a direct vLLM launch, use
+`--additional-config '{"hy4_batch_invariance": true}'` with the same engine
+settings. To roll back, omit the new flag or set it to `false` and restart
+the workers. An explicitly enabled `hy4_decode_allgather` remains independent.
+The generic `rl_config.enable_batch_invariant` is unchanged.
+
+Use this with the 78-layer, hidden-size 6144, top-8 HY4 VL BF16 checkpoint
+on a single A5 node with TP8/EP8 and the V1 eager runner. The supported
+request cap is 1–4. Use unpadded batches with no sequence or context
+parallelism, shared expert DP, LoRA, speculative decoding, fused MC2 or
+prefill MC2.
+The switch leaves sampling, KV layout and the packed attention call intact.
+
+- Prefill and mixed batches split the local attention projections, dense
+  FFN, router, shared experts and TP sums at request boundaries. The vision
+  encoder processes each image grid separately.
+- Pure decode keeps local projections batched and groups each TP sum into
+  pairs of rows with a final single row for odd batches. This preserves
+  the small-message BF16 reduction order observed on A5.
+- Both phases split the hyper-connection (HC) operations by request and
+  the vocabulary projection by output row. Extra launches cost throughput
+  compared with unrestricted batching.
+
+Run the opt-in eight-NPU smoke test from the checkout with the pinned vLLM
+and a local BF16 checkpoint. It checks actual batch widths on every rank,
+greedy token IDs and selected-token log probabilities against single-request
+runs, then reports output tokens per second including prefill.
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
+for cap in 2 4; do
+    python tests/e2e/nightly/single_node/run_hy4_batch_invariance.py --model "$HY4_MODEL" --batch-size "$cap"
+done
+```
+
+For GRPO, also compare the rollout and actor log probabilities on the same
+masked response tokens before each update. Check that every absolute
+difference is finite and below 0.01. Repeat this check after changes to
+the hardware, communication library, model or batch policy.
+
 ## Start the inference service
 
 When mounting the checkouts into the pinned image, make its packaged

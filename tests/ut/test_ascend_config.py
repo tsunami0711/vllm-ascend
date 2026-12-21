@@ -345,6 +345,8 @@ class TestAscendConfig(TestBase):
         test_vllm_config = VllmConfig()
         # No additional config given, check the default value here.
         ascend_config = init_ascend_config(test_vllm_config)
+        self.assertFalse(ascend_config.hy4_batch_invariance)
+        self.assertFalse(ascend_config.hy4_decode_allgather)
         self.assertFalse(ascend_config.multistream_overlap_shared_expert)
         self.assertFalse(ascend_config.enable_kv_nz)
         self.assertEqual(ascend_config.weight_nz_mode, 1)
@@ -438,6 +440,18 @@ class TestAscendConfig(TestBase):
         test_vllm_config.additional_config = {"rl_config": {"enabled": True}}
 
         self.assertIsNot(init_ascend_config(test_vllm_config), init_ascend_config(test_vllm_config))
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.patch.hy4_vl.batch_invariance.validate_hy4_batch_invariance")
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_hy4_batch_invariance_enables_allgather(self, mock_fix_incompatible_config, validate):
+        config = VllmConfig()
+        config.additional_config = {"hy4_batch_invariance": True}
+        ascend_config = init_ascend_config(config)
+        validate.assert_called_once()
+        self.assertTrue(ascend_config.hy4_batch_invariance)
+        self.assertTrue(ascend_config.hy4_decode_allgather)
+        self.assertFalse(ascend_config.rl_config.enable_batch_invariant)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

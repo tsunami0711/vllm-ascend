@@ -424,6 +424,7 @@ class AscendConfig:
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "hy4_decode_allgather": false,
+            "hy4_batch_invariance": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "enable_mc2_hierarchy_comm": false,
@@ -568,13 +569,16 @@ class AscendConfig:
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
     multistream_engram_overlap: bool = dataclasses.field(
-        default_factory=lambda: get_current_hardware_profile().device_adaptor_family
-        == DeviceAdaptorFamily.FP8_OPTIMIZED
+        default_factory=lambda: (
+            get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        )
     )
     enable_prefill_mc2: bool = False
     # For HY4 VL TP8/EP8, match the training-side BF16 MoE combine order
     # on small A5 decode batches. Larger batches keep the hardware policy.
     hy4_decode_allgather: bool = False
+    # Request-isolated HY4 BF16 rollout. Implies small-batch AllGather.
+    hy4_batch_invariance: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
@@ -957,6 +961,21 @@ class AscendConfig:
 
         # sparse KV offload vs packed SFA main cache mutex
         self._validate_sparse_packed_kv_offload_compatibility()
+
+        if self.hy4_batch_invariance:
+            from vllm_ascend.patch.hy4_vl.batch_invariance import validate_hy4_batch_invariance
+
+            if self.enable_shared_expert_dp or self.enable_dsa_cp or enable_sp(vllm_config=vc):
+                raise ValueError(
+                    "hy4_batch_invariance does not support shared expert DP, DSA-CP or sequence parallelism"
+                )
+            validate_hy4_batch_invariance(
+                vc,
+                is_a5=get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED,
+                use_mc2=self.enable_prefill_mc2 or bool(self.enable_fused_mc2),
+            )
+            self.hy4_decode_allgather = True
+            logger.info_once("HY4 batch invariance enabled with small-batch AllGather.")
         return self
 
     @property
