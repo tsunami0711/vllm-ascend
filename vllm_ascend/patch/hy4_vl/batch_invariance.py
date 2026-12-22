@@ -23,7 +23,25 @@ _DECODE_GROUP = 2
 _MISSING = object()
 
 
-def validate_hy4_batch_invariance(config, *, is_a5: bool, use_mc2: bool) -> None:
+def _is_hy4_vl_model(model, active_config) -> bool:
+    hf = model.hf_config
+    if hf.model_type == "hy_v4_vl":
+        return True
+    # init_vllm_registered_model calls with_hf_config, which validates a
+    # copy for the text decoder while the VL parent is still active.
+    # Never opt a standalone HY4 text engine into the VL policy.
+    parent = getattr(active_config, "model_config", None)
+    return (
+        hf.model_type == "hy_v4"
+        and parent is not None
+        and parent.hf_config.model_type == "hy_v4_vl"
+        and parent.model == model.model
+        and model.is_multimodal_model
+        and hf.architectures == ["HYV4ForCausalLM"]
+    )
+
+
+def validate_hy4_batch_invariance(config, *, is_a5: bool, use_mc2: bool, active_config=None) -> None:
     model = config.model_config
     parallel = config.parallel_config
     scheduler = config.scheduler_config
@@ -31,7 +49,7 @@ def validate_hy4_batch_invariance(config, *, is_a5: bool, use_mc2: bool) -> None
     top_k = getattr(text, "num_experts_per_tok", getattr(text, "top_k_experts", None))
     if (
         not is_a5
-        or model.hf_config.model_type != "hy_v4_vl"
+        or not _is_hy4_vl_model(model, active_config)
         or model.dtype != torch.bfloat16
         or model.quantization is not None
         or config.quant_config is not None

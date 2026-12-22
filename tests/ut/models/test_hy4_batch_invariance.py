@@ -137,6 +137,34 @@ class TestHY4Configuration(unittest.TestCase):
             self.config.scheduler_config.max_num_seqs = cap
             validate_hy4_batch_invariance(self.config, is_a5=True, use_mc2=False)
 
+    def test_nested_language_model(self):
+        model = self.config.model_config
+        parent = NS(model_config=NS(hf_config=model.hf_config, model="hy4-vl"))
+        model.model = "hy4-vl"
+        model.is_multimodal_model = True
+        model.hf_config = NS(model_type="hy_v4", architectures=["HYV4ForCausalLM"])
+
+        def validate(active):
+            validate_hy4_batch_invariance(self.config, is_a5=True, use_mc2=False, active_config=active)
+
+        validate(parent)
+        for active in (None, self.config):
+            with self.assertRaises(ValueError):
+                validate(active)
+        for target, key, invalid in (
+            (parent.model_config, "model", "other"),
+            (model, "is_multimodal_model", False),
+            (model.hf_config, "architectures", ["OtherForCausalLM"]),
+            (model.hf_text_config, "top_k_experts", 4),
+            (model, "dtype", torch.float16),
+        ):
+            with self.subTest(key=key):
+                saved = getattr(target, key)
+                setattr(target, key, invalid)
+                with self.assertRaises(ValueError):
+                    validate(parent)
+                setattr(target, key, saved)
+
     def test_reject_unsupported(self):
         cfg = self.config
         for target, field, value in (

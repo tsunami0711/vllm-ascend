@@ -963,6 +963,8 @@ class AscendConfig:
         self._validate_sparse_packed_kv_offload_compatibility()
 
         if self.hy4_batch_invariance:
+            from vllm.config import get_current_vllm_config_or_none
+
             from vllm_ascend.patch.hy4_vl.batch_invariance import validate_hy4_batch_invariance
 
             if self.enable_shared_expert_dp or self.enable_dsa_cp or enable_sp(vllm_config=vc):
@@ -971,6 +973,7 @@ class AscendConfig:
                 )
             validate_hy4_batch_invariance(
                 vc,
+                active_config=get_current_vllm_config_or_none(),
                 is_a5=get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED,
                 use_mc2=self.enable_prefill_mc2 or bool(self.enable_fused_mc2),
             )
