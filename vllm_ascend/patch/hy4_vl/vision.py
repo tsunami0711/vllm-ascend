@@ -141,6 +141,7 @@ class HYV4VisionPatchEmbed(nn.Module):
             .float()
             .reshape(1, self.position_edge, self.position_edge, self.config.hidden_size)
             .permute(0, 3, 1, 2)
+            .contiguous()
         )
         positional = []
         for t, h, w in grid_thw:
